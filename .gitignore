@@ -17,10 +17,17 @@ android/.cxx/
 # iOS build artifacts & local config
 ios/App/Pods/
 ios/App/build/
+ios/build/
 ios/DerivedData/
 ios/App/App.xcworkspace/xcuserdata/
 ios/App/App.xcodeproj/xcuserdata/
 ios/App/App.xcodeproj/project.xcworkspace/xcuserdata/
+ios/fastlane/report.xml
+ios/fastlane/Preview.html
+ios/fastlane/test_output/
+*.ipa
+*.dSYM.zip
+*.dSYM
 
 # Keystores & signing secrets
 *.jks

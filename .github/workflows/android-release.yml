@@ -1,0 +1,175 @@
+name: Android release
+
+on:
+  workflow_dispatch:
+    inputs:
+      track:
+        description: Google Play track
+        type: choice
+        options:
+          - internal
+          - alpha
+          - beta
+          - production
+        default: internal
+      release_status:
+        description: Release status on the track
+        type: choice
+        options:
+          - completed
+          - draft
+        default: completed
+      skip_upload:
+        description: Only build the AAB, don't upload to Google Play
+        type: boolean
+        default: false
+      skip_assets:
+        description: Upload the build only, skip the store listing text and graphics
+        type: boolean
+        default: false
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      PLAY_TRACK: ${{ inputs.track || 'internal' }}
+      PLAY_RELEASE_STATUS: ${{ inputs.release_status || 'completed' }}
+      SKIP_STORE_ASSETS: ${{ inputs.skip_assets == true }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+          working-directory: android
+
+      - name: Make sure the Android SDK has the platforms and build tools we need
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n 1 || true)"
+          fi
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager || true)"
+          fi
+
+          # compileSdkVersion is 37 in android/variables.gradle
+          missing=()
+          for pkg in "platforms;android-37.0" "build-tools;37.0.0"; do
+            [ -d "$SDK/${pkg/;/\/}" ] || missing+=("$pkg")
+          done
+
+          if [ ${#missing[@]} -eq 0 ]; then
+            echo "Android SDK already has platforms;android-37.0 and build-tools;37.0.0"
+            exit 0
+          fi
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found, can't install: ${missing[*]}"
+            exit 1
+          fi
+
+          echo "Installing: ${missing[*]}"
+          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses > /dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK" "${missing[@]}"
+
+      - run: npm ci
+      - run: npm run build
+      - run: npx cap sync android
+
+      - name: Prepare signing key and Play Store key
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PLAY_STORE_JSON_KEY_CONTENT: ${{ secrets.PLAY_STORE_JSON_KEY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/signing"
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/signing/upload-keystore.jks"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/signing/upload-keystore.jks" >> "$GITHUB_ENV"
+          elif [ -f /secrets/upload-keystore.jks ]; then
+            echo "ANDROID_KEYSTORE_PATH=/secrets/upload-keystore.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No upload keystore found; the release build will be unsigned"
+          fi
+
+          if [ -n "$PLAY_STORE_JSON_KEY_CONTENT" ]; then
+            printf '%s' "$PLAY_STORE_JSON_KEY_CONTENT" > "$RUNNER_TEMP/signing/play-store-key.json"
+            echo "PLAY_STORE_JSON_KEY=$RUNNER_TEMP/signing/play-store-key.json" >> "$GITHUB_ENV"
+          elif [ -f /secrets/play-store-key.json ]; then
+            echo "PLAY_STORE_JSON_KEY=/secrets/play-store-key.json" >> "$GITHUB_ENV"
+          fi
+
+      - name: Check signing and Play Store secrets
+        if: ${{ github.ref == 'refs/heads/main' && inputs.skip_upload != true }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PLAY_STORE_JSON_KEY_CONTENT: ${{ secrets.PLAY_STORE_JSON_KEY }}
+        run: |
+          missing=()
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] && [ ! -f /secrets/upload-keystore.jks ]; then
+            missing+=("ANDROID_KEYSTORE_BASE64")
+          fi
+          if [ -z "$PLAY_STORE_JSON_KEY_CONTENT" ] && [ ! -f /secrets/play-store-key.json ]; then
+            missing+=("PLAY_STORE_JSON_KEY")
+          fi
+          for name in ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::Can't upload to Google Play. Missing GitHub Actions secrets: ${missing[*]}. Add them under Settings -> Secrets and variables -> Actions, or run this workflow with skip_upload to only build the AAB."
+            exit 1
+          fi
+
+      # Store publishing only happens from main. Manual runs on other branches just build the AAB.
+      - name: Build release
+        if: ${{ github.ref != 'refs/heads/main' || inputs.skip_upload == true }}
+        working-directory: android
+        run: bundle exec fastlane android build_release
+
+      - name: Build and upload to Google Play
+        if: ${{ github.ref == 'refs/heads/main' && inputs.skip_upload != true }}
+        working-directory: android
+        run: bundle exec fastlane android deploy
+
+      - name: Upload AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release-aab
+          path: |
+            android/app/build/outputs/bundle/release/*.aab
+            android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: warn
+
+      - name: Remove signing files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/signing"

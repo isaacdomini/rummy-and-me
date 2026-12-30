@@ -1,0 +1,96 @@
+name: iOS release
+
+on:
+  workflow_dispatch:
+    inputs:
+      destination:
+        description: Where to upload
+        type: choice
+        options:
+          - testflight
+          - appstore
+        default: testflight
+      skip_upload:
+        description: Only build the IPA, don't upload
+        type: boolean
+        default: false
+      skip_assets:
+        description: Upload the build only, skip App Store metadata and screenshots
+        type: boolean
+        default: false
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: ios-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    env:
+      APP_STORE_CONNECT_API_KEY_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_KEY_ID }}
+      APP_STORE_CONNECT_API_KEY_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ISSUER_ID }}
+      APP_STORE_CONNECT_API_KEY_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY_KEY }}
+      APP_STORE_CONNECT_API_KEY_IS_BASE64: 'true'
+      IOS_DIST_CERTIFICATE_BASE64: ${{ secrets.IOS_DIST_CERTIFICATE_BASE64 }}
+      IOS_DIST_CERTIFICATE_PASSWORD: ${{ secrets.IOS_DIST_CERTIFICATE_PASSWORD }}
+      IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+      SKIP_STORE_ASSETS: ${{ inputs.skip_assets == true }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+          working-directory: ios
+
+      - run: npm ci
+      - run: npm run build
+      - run: npx cap sync ios
+
+      - name: Check App Store Connect and signing secrets
+        run: |
+          missing=()
+          for name in APP_STORE_CONNECT_API_KEY_KEY_ID APP_STORE_CONNECT_API_KEY_ISSUER_ID APP_STORE_CONNECT_API_KEY_KEY IOS_DIST_CERTIFICATE_BASE64 IOS_PROVISIONING_PROFILE_BASE64; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::Can't build or upload the iOS app. Missing GitHub Actions secrets: ${missing[*]}. Add them under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      # Store publishing only happens from main. Manual runs on other branches just build the IPA.
+      - name: Build release
+        if: ${{ github.ref != 'refs/heads/main' || inputs.skip_upload == true }}
+        working-directory: ios
+        run: bundle exec fastlane ios build_release
+
+      # Pushes to main (inputs.destination is empty) and manual runs defaulting to testflight go to TestFlight.
+      - name: Upload to TestFlight
+        if: ${{ github.ref == 'refs/heads/main' && inputs.skip_upload != true && inputs.destination != 'appstore' }}
+        working-directory: ios
+        run: bundle exec fastlane ios beta
+
+      - name: Upload to App Store Connect
+        if: ${{ github.ref == 'refs/heads/main' && inputs.skip_upload != true && inputs.destination == 'appstore' }}
+        working-directory: ios
+        run: bundle exec fastlane ios release
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release-ipa
+          path: ios/build/*.ipa
+          if-no-files-found: warn
