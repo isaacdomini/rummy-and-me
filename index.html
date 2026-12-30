@@ -1380,6 +1380,12 @@ function boot(){
       if (code && state?.phase === 'lobby'){ goHome(); return true; }
       if (code){ actions.leave(); return true; }
       return false;
+    },
+    onUrlOpen(url){
+      try {
+        const c = new URL(url).hash.slice(1).trim().toUpperCase();
+        if (c && c !== code && c !== pending) openTable(c);
+      } catch {}
     }
   });
   setTimeout(() => { if (link === 'wait') setLink('off'); }, 8000);

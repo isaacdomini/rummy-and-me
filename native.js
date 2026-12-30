@@ -4,9 +4,9 @@ import { Share } from '@capacitor/share';
 import { StatusBar, Style } from '@capacitor/status-bar';
 
 export const isNative = Capacitor.isNativePlatform();
-export const WEB_SHARE_URL = 'https://georgeantony175.github.io/rummy-and-me/';
+export const WEB_SHARE_URL = 'https://rummyandme.tesarsoft.com/';
 
-export async function initNative({ onBack } = {}) {
+export async function initNative({ onBack, onUrlOpen } = {}) {
   if (!isNative) return;
   try {
     await StatusBar.setStyle({ style: Style.Dark });
@@ -19,6 +19,17 @@ export async function initNative({ onBack } = {}) {
       await App.addListener('backButton', () => {
         if (!onBack()) App.exitApp();
       });
+    } catch {}
+  }
+  if (onUrlOpen) {
+    try {
+      await App.addListener('appUrlOpen', ({ url }) => {
+        if (url) onUrlOpen(url);
+      });
+    } catch {}
+    try {
+      const launch = await App.getLaunchUrl();
+      if (launch?.url) onUrlOpen(launch.url);
     } catch {}
   }
 }
